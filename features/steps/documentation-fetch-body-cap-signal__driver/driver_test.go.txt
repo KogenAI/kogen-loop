@@ -1,0 +1,90 @@
+package tools
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestDocumentationFetchBodyCapSignalDriver serves one fixture response selected by
+// DFBC_CASE, fetches it through Documentation.Lookup and prints one DFBC line.
+func TestDocumentationFetchBodyCapSignalDriver(t *testing.T) {
+	const cap = 8388608
+	which := os.Getenv("DFBC_CASE")
+	var written atomic.Int64
+	// sendCapped writes exactly cap bytes, flushes them and, when wait is set, keeps the
+	// response open until the client goes away: a reader that asks for one byte more blocks.
+	sendCapped := func(w http.ResponseWriter, r *http.Request, wait bool) {
+		chunk := []byte(strings.Repeat("a", 65536))
+		for sent := 0; sent < cap; sent += len(chunk) {
+			n, err := w.Write(chunk)
+			written.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if wait {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch which {
+		case "framed-exact":
+			w.Header().Set("Content-Length", strconv.Itoa(cap))
+			sendCapped(w, r, false)
+		case "framed-over":
+			w.Header().Set("Content-Length", strconv.Itoa(cap+1))
+			sendCapped(w, r, true)
+		case "unframed-full":
+			sendCapped(w, r, true)
+		case "unframed-short":
+			if f, ok := w.(http.Flusher); ok {
+				w.Write([]byte(strings.Repeat("b", 2500)))
+				f.Flush()
+				w.Write([]byte(strings.Repeat("b", 2500)))
+			}
+		case "small", "small-ranged":
+			fmt.Fprint(w, "small body\n")
+		case "search":
+			fmt.Fprintf(w, `{"sources":[{"url":"http://%s/a","title":"A"}]}`, r.Host)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer origin.Close()
+	args := map[string]any{"operation": "fetch", "url": origin.URL + "/page", "base": origin.URL}
+	switch which {
+	case "small-ranged":
+		args["offset"] = 6
+	case "search":
+		args["operation"], args["query"] = "search", "q"
+	}
+	text := Documentation{Timeout: 8 * time.Second}.Lookup(args)
+	var result map[string]any
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		t.Fatalf("lookup result is not JSON: %v\n%.300s", err, text)
+	}
+	line := map[string]any{"case": which, "outputBytes": len(text), "origin": origin.URL}
+	if len(text) >= 2000 {
+		delete(result, "body")
+	}
+	line["result"] = result
+	b, err := json.Marshal(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("DFBC " + string(b))
+}

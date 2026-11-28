@@ -1,0 +1,81 @@
+{
+  "correct": {
+    "files": {
+      "tools/documentation.go": {
+        "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -30,6 +30,9 @@ const (\n \tdocOutputLimit = 16_384\n \tdocBodyLimit   = 8 << 20\n \tdocRedirects   = 5\n+\tdocComplete    = \"complete\"\n+\tdocCapped      = \"capped\"\n+\tdocUnknown     = \"unknown\"\n \tdocUnsupported = \"documentation source unsupported\"\n \tdocUnreachable = \"documentation source unreachable\"\n \tdocUntrusted   = \"documentation response untrusted\"\n@@ -44,6 +47,10 @@ type docResult struct {\n \tUntrusted, Truncated          bool\n \tError                         string\n \n+\t// Completeness is body_completeness of a fetch whose body was read: complete, capped\n+\t// or unknown. Empty when no body was read.\n+\tCompleteness string\n+\n \t// Fetch outcomes report body_total; ranged ones also body_offset. Start is the source\n \t// byte where Body begins, Synth the bytes of Body that are a synthetic marker prefix.\n \tFetch, Ranged          bool\n@@ -76,6 +83,9 @@ func (r docResult) value() map[string]any {\n \t}\n \tif r.Fetch {\n \t\tv[\"body_total\"] = r.Total\n+\t\tif r.Completeness != \"\" {\n+\t\t\tv[\"body_completeness\"] = r.Completeness\n+\t\t}\n \t\tif r.Ranged {\n \t\t\tv[\"body_offset\"] = r.BodyOffset\n \t\t}\n@@ -188,7 +198,7 @@ func (d Documentation) publicSearch(query string) docResult {\n \tif prefix == \"\" {\n \t\tprefix = \"https://www.bing.com/search?q=\"\n \t}\n-\tstatus, body, err := d.get(prefix+docEscape(query)+\"&setlang=en\", \"\")\n+\tstatus, body, _, err := d.get(prefix+docEscape(query)+\"&setlang=en\", \"\")\n \tswitch {\n \tcase err != nil:\n \t\treturn docOf(\"search\", \"unreachable\", query, \"\", nil, \"\", false, docUnreachable)\n@@ -206,12 +216,12 @@ func (d Documentation) publicFetch(query, u string, rg docRange) docResult {\n \tif !docHTTPURL(u) {\n \t\treturn docFetchFailure(docUnsupportedResult(\"fetch\", query, u), rg)\n \t}\n-\tstatus, body, err := d.get(u, \"\")\n-\treturn classifyFetch(query, u, status, body, err, rg)\n+\tstatus, body, completeness, err := d.get(u, \"\")\n+\treturn classifyFetch(query, u, status, body, completeness, err, rg)\n }\n \n func (d Documentation) basedSearch(query, base string) docResult {\n-\tstatus, body, err := d.get(base+\"/search?q=\"+docEscape(query), base)\n+\tstatus, body, _, err := d.get(base+\"/search?q=\"+docEscape(query), base)\n \tswitch {\n \tcase err != nil:\n \t\treturn docOf(\"search\", \"unreachable\", query, \"\", nil, \"\", false, docUnreachable)\n@@ -225,11 +235,11 @@ func (d Documentation) basedFetch(query, u, base string, rg docRange) docResult\n \tif !strings.HasPrefix(u, base) || !docSameOrigin(u, base) {\n \t\treturn docFetchFailure(docUnsupportedResult(\"fetch\", query, u), rg)\n \t}\n-\tstatus, body, err := d.get(u, base)\n-\treturn classifyFetch(query, u, status, body, err, rg)\n+\tstatus, body, completeness, err := d.get(u, base)\n+\treturn classifyFetch(query, u, status, body, completeness, err, rg)\n }\n \n-func classifyFetch(query, u string, status int, raw []byte, err error, rg docRange) docResult {\n+func classifyFetch(query, u string, status int, raw []byte, completeness string, err error, rg docRange) docResult {\n \tswitch {\n \tcase err != nil:\n \t\treturn docFetchFailure(docOf(\"fetch\", \"unreachable\", query, u, nil, \"\", false, docUnreachable), rg)\n@@ -246,6 +256,7 @@ func classifyFetch(query, u string, status int, raw []byte, err error, rg docRan\n \t\t\tif at < 0 {\n \t\t\t\tr := docOf(\"fetch\", \"not_found\", query, u, nil, \"\", true, \"find text not found in the page\")\n \t\t\t\tr.Fetch, r.Ranged, r.Total, r.BodyOffset = true, true, len(text), start\n+\t\t\t\tr.Completeness = completeness\n \t\t\t\treturn r\n \t\t\t}\n \t\t\tstart = at\n@@ -260,6 +271,7 @@ func classifyFetch(query, u string, status int, raw []byte, err error, rg docRan\n \t\t}\n \t}\n \tr.Fetch, r.Ranged, r.Total, r.Start, r.BodyOffset = true, rg.Set, len(text), start, start\n+\tr.Completeness = completeness\n \treturn r\n }\n \n@@ -354,28 +366,28 @@ func docEscape(s string) string {\n \n // get follows at most five redirects. With a base, no request leaves that origin: a URL\n // outside it ends the walk with status 0.\n-func (d Documentation) get(raw, base string) (int, []byte, error) {\n+func (d Documentation) get(raw, base string) (int, []byte, string, error) {\n \tcurrent := docCanonical(raw)\n \tfor left := docRedirects + 1; ; left-- {\n \t\tif left < 1 || base != \"\" && !docAllowed(current, base) {\n-\t\t\treturn 0, nil, nil\n+\t\t\treturn 0, nil, \"\", nil\n \t\t}\n-\t\tstatus, header, body, err := d.once(current)\n+\t\tstatus, header, body, completeness, err := d.once(current)\n \t\tif err != nil {\n-\t\t\treturn 0, nil, err\n+\t\t\treturn 0, nil, \"\", err\n \t\t}\n \t\tswitch status {\n \t\tcase 301, 302, 303, 307, 308:\n \t\tdefault:\n-\t\t\treturn status, body, nil\n+\t\t\treturn status, body, completeness, nil\n \t\t}\n \t\tlocation := strings.TrimSpace(header.Get(\"Location\"))\n \t\tif location == \"\" {\n-\t\t\treturn status, body, nil\n+\t\t\treturn status, body, completeness, nil\n \t\t}\n \t\tnext := docResolve(current, location)\n \t\tif !docHTTPURL(next) || base != \"\" && !docAllowed(next, base) {\n-\t\t\treturn status, body, nil\n+\t\t\treturn status, body, completeness, nil\n \t\t}\n \t\tcurrent = next\n \t}\n@@ -393,7 +405,7 @@ func docResolve(current, location string) string {\n \treturn docCanonical(base.ResolveReference(ref).String())\n }\n \n-func (d Documentation) once(u string) (int, http.Header, []byte, error) {\n+func (d Documentation) once(u string) (int, http.Header, []byte, string, error) {\n \ttimeout := d.Timeout\n \tif timeout <= 0 {\n \t\ttimeout = 20 * time.Second\n@@ -416,21 +428,38 @@ func (d Documentation) once(u string) (int, http.Header, []byte, error) {\n \t}\n \treq, err := http.NewRequest(http.MethodGet, u, nil)\n \tif err != nil {\n-\t\treturn 0, nil, nil, err\n+\t\treturn 0, nil, nil, \"\", err\n \t}\n \treq.Header.Set(\"User-Agent\", agent)\n \treq.Header.Set(\"Accept\", \"text/html\")\n \treq.Header.Set(\"Accept-Language\", \"en\")\n \tresp, err := client.Do(req)\n \tif err != nil {\n-\t\treturn 0, nil, nil, err\n+\t\treturn 0, nil, nil, \"\", err\n \t}\n \tdefer resp.Body.Close()\n \tbody, err := io.ReadAll(io.LimitReader(resp.Body, docBodyLimit))\n \tif err != nil {\n-\t\treturn 0, nil, nil, err\n+\t\treturn 0, nil, nil, \"\", err\n \t}\n-\treturn resp.StatusCode, resp.Header, body, nil\n+\treturn resp.StatusCode, resp.Header, body, docCompleteness(len(body), resp.ContentLength), nil\n+}\n+\n+// docCompleteness classifies a body read through the hard cap using only evidence the\n+// read already has: a body shorter than the cap ended at EOF; at the cap, a valid\n+// Content-Length above it proves the response is larger, one equal to it proves the\n+// response ended there, and anything else (chunked or close-delimited) is unknown. It\n+// never reads past the cap.\n+func docCompleteness(read int, contentLength int64) string {\n+\tswitch {\n+\tcase read < docBodyLimit:\n+\t\treturn docComplete\n+\tcase contentLength > docBodyLimit:\n+\t\treturn docCapped\n+\tcase contentLength == docBodyLimit:\n+\t\treturn docComplete\n+\t}\n+\treturn docUnknown\n }\n \n // docCanonical lowercases the host and drops any userinfo.\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "every full buffer is capped",
+      "scenario": "A validly framed response of exactly 8 MiB is complete",
+      "step": "Then documentation-fetch-body-cap-signal: the fetch is retrieved and its added completeness field is \"complete\"",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -451,15 +451,10 @@ func (d Documentation) once(u string) (int, http.Header, []byte, string, error)\n // response ended there, and anything else (chunked or close-delimited) is unknown. It\n // never reads past the cap.\n func docCompleteness(read int, contentLength int64) string {\n-\tswitch {\n-\tcase read < docBodyLimit:\n-\t\treturn docComplete\n-\tcase contentLength > docBodyLimit:\n-\t\treturn docCapped\n-\tcase contentLength == docBodyLimit:\n+\tif read < docBodyLimit {\n \t\treturn docComplete\n \t}\n-\treturn docUnknown\n+\treturn docCapped\n }\n \n // docCanonical lowercases the host and drops any userinfo.\n"
+        }
+      }
+    },
+    {
+      "name": "an extra byte is read beyond the cap",
+      "scenario": "A response framed as larger than 8 MiB is capped without reading beyond the cap",
+      "step": "Then documentation-fetch-body-cap-signal: the fetch is retrieved and its added completeness field is \"capped\"",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -438,10 +438,13 @@ func (d Documentation) once(u string) (int, http.Header, []byte, string, error)\n \t\treturn 0, nil, nil, \"\", err\n \t}\n \tdefer resp.Body.Close()\n-\tbody, err := io.ReadAll(io.LimitReader(resp.Body, docBodyLimit))\n+\tbody, err := io.ReadAll(io.LimitReader(resp.Body, docBodyLimit+1))\n \tif err != nil {\n \t\treturn 0, nil, nil, \"\", err\n \t}\n+\tif len(body) > docBodyLimit {\n+\t\treturn resp.StatusCode, resp.Header, body[:docBodyLimit], docCapped, nil\n+\t}\n \treturn resp.StatusCode, resp.Header, body, docCompleteness(len(body), resp.ContentLength), nil\n }\n \n"
+        }
+      }
+    },
+    {
+      "name": "unframed full buffer is reported complete",
+      "scenario": "A full buffer without EOF or decisive framing is unknown",
+      "step": "Then documentation-fetch-body-cap-signal: the fetch is retrieved and its added completeness field is \"unknown\"",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -456,10 +456,8 @@ func docCompleteness(read int, contentLength int64) string {\n \t\treturn docComplete\n \tcase contentLength > docBodyLimit:\n \t\treturn docCapped\n-\tcase contentLength == docBodyLimit:\n-\t\treturn docComplete\n \t}\n-\treturn docUnknown\n+\treturn docComplete\n }\n \n // docCanonical lowercases the host and drops any userinfo.\n"
+        }
+      }
+    },
+    {
+      "name": "body read one byte short of the cap",
+      "scenario": "A response framed as larger than 8 MiB is read only up to the cap and the output limit holds",
+      "step": "And documentation-fetch-body-cap-signal: body_total is 8388608",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -438,7 +438,7 @@ func (d Documentation) once(u string) (int, http.Header, []byte, string, error)\n \t\treturn 0, nil, nil, \"\", err\n \t}\n \tdefer resp.Body.Close()\n-\tbody, err := io.ReadAll(io.LimitReader(resp.Body, docBodyLimit))\n+\tbody, err := io.ReadAll(io.LimitReader(resp.Body, docBodyLimit-1))\n \tif err != nil {\n \t\treturn 0, nil, nil, \"\", err\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "search results gain a completeness field",
+      "scenario": "Search results are unchanged",
+      "step": "Then documentation-fetch-body-cap-signal: the result is exactly",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -81,6 +81,9 @@ func (r docResult) value() map[string]any {\n \t\t\"operation\": r.Operation, \"status\": r.Status, \"query\": r.Query, \"url\": r.URL, \"sources\": sources,\n \t\t\"body\": r.Body, \"untrusted\": r.Untrusted, \"truncated\": r.Truncated, \"error\": r.Error,\n \t}\n+\tif r.Operation == \"search\" {\n+\t\tv[\"body_completeness\"] = docComplete\n+\t}\n \tif r.Fetch {\n \t\tv[\"body_total\"] = r.Total\n \t\tif r.Completeness != \"\" {\n"
+        }
+      }
+    },
+    {
+      "name": "small fetch reports a wrong body_total",
+      "scenario": "A small complete fetch keeps its body and metadata",
+      "step": "Then documentation-fetch-body-cap-signal: the result apart from any added field is exactly",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -83,5 +83,5 @@ func (r docResult) value() map[string]any {\n \t}\n \tif r.Fetch {\n-\t\tv[\"body_total\"] = r.Total\n+\t\tv[\"body_total\"] = r.Total + 1\n \t\tif r.Completeness != \"\" {\n \t\t\tv[\"body_completeness\"] = r.Completeness\n"
+        }
+      }
+    },
+    {
+      "name": "ranged fetch reports a shifted body_offset",
+      "scenario": "A ranged small fetch keeps its offsets",
+      "step": "Then documentation-fetch-body-cap-signal: the result apart from any added field is exactly",
+      "files": {
+        "tools/documentation.go": {
+          "patch": "--- a/tools/documentation.go\n+++ b/tools/documentation.go\n@@ -88,5 +88,5 @@ func (r docResult) value() map[string]any {\n \t\t}\n \t\tif r.Ranged {\n-\t\t\tv[\"body_offset\"] = r.BodyOffset\n+\t\t\tv[\"body_offset\"] = r.BodyOffset + 1\n \t\t}\n \t\tif r.HasNext {\n"
+        }
+      }
+    }
+  ]
+}
