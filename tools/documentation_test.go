@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -191,6 +192,54 @@ func TestASameOriginRedirectDoesNotForwardUserinfo(t *testing.T) {
 	}
 	if got["status"] != "retrieved" || got["body"] != "land" || got["url"] != origin.URL+"/start" {
 		t.Errorf("result %v", got)
+	}
+}
+
+// redirectChain serves n same-origin redirects: /hop/0 through /hop/(n-1) answer 302 to
+// the next hop, /hop/n answers FINAL.
+func redirectChain(n int) func(w http.ResponseWriter, r *http.Request, base string) {
+	return func(w http.ResponseWriter, r *http.Request, base string) {
+		hop, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/hop/"))
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if hop < n {
+			w.Header().Set("Location", "/hop/"+strconv.Itoa(hop+1))
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		io.WriteString(w, "FINAL")
+	}
+}
+
+func TestAFetchFollowsFiveSameOriginRedirects(t *testing.T) {
+	t.Parallel()
+	origin := newFixtureOrigin(t, redirectChain(5))
+	got, _ := lookup(t, Documentation{}, map[string]any{"operation": "fetch", "url": origin.URL + "/hop/0", "base": origin.URL})
+	if got["status"] != "retrieved" || got["body"] != "FINAL" || got["url"] != origin.URL+"/hop/0" {
+		t.Errorf("result %v", got)
+	}
+	origin.mu.Lock()
+	requests := len(origin.requests)
+	origin.mu.Unlock()
+	if requests != 6 {
+		t.Errorf("the origin was asked %d times, want 6", requests)
+	}
+}
+
+func TestASixthRedirectIsNotFollowed(t *testing.T) {
+	t.Parallel()
+	origin := newFixtureOrigin(t, redirectChain(6))
+	got, _ := lookup(t, Documentation{}, map[string]any{"operation": "fetch", "url": origin.URL + "/hop/0", "base": origin.URL})
+	if got["status"] != "unsupported" || got["error"] != "documentation source unsupported" || got["body"] != "" || got["url"] != origin.URL+"/hop/0" {
+		t.Errorf("result %v", got)
+	}
+	origin.mu.Lock()
+	requests := len(origin.requests)
+	origin.mu.Unlock()
+	if requests != 6 {
+		t.Errorf("the origin was asked %d times, want 6", requests)
 	}
 }
 

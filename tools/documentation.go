@@ -356,7 +356,7 @@ func docEscape(s string) string {
 // outside it ends the walk with status 0.
 func (d Documentation) get(raw, base string) (int, []byte, error) {
 	current := docCanonical(raw)
-	for left := docRedirects; ; left-- {
+	for left := docRedirects + 1; ; left-- {
 		if left < 1 || base != "" && !docAllowed(current, base) {
 			return 0, nil, nil
 		}
