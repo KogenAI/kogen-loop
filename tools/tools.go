@@ -1023,6 +1023,9 @@ func (t *Tools) shell(ctx context.Context, args map[string]any) (Classified, err
 	wait := 45 * time.Second
 	if hasHandle {
 		wait = 30 * time.Second
+		if args["long_wait"] == true {
+			wait = 300 * time.Second
+		}
 	}
 	var elapsed <-chan time.Time
 	waitStarted := t.clock()

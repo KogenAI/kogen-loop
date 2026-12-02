@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -41,6 +42,14 @@ func TestGenericDefinitionsMatchTheGolden(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, want[name]) {
 				t.Errorf("definition differs\n got: %s\nwant: %s", mustJSON(t, got), mustJSON(t, want[name]))
+			}
+			if name == ShellTool {
+				params := def["parameters"].(map[string]any)
+				props := params["properties"].(map[string]any)
+				opt, _ := props["long_wait"].(map[string]any)
+				if opt["type"] != "boolean" || slices.Contains(params["required"].([]any), "long_wait") {
+					t.Errorf("shell long_wait must be an optional boolean: %v", params)
+				}
 			}
 			inst, ok := (&Tools{}).Definition(name)
 			if !ok || !bytes.Equal(mustJSON(t, inst), mustJSON(t, def)) {
