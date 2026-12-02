@@ -13,8 +13,8 @@ import (
 // worker_result), which Kogen keeps and compares against its own copy of the golden file.
 var genericNames = []string{ShellTool, ViewImageTool, ReadFileTool, WriteFileTool, ListFilesTool, SearchTextTool, DocumentationTool}
 
-// TestGenericDefinitionsMatchTheGolden compares each generic definition with the JSON the
-// Elixir functions returned (kept in the golden file), as parsed values.
+// TestGenericDefinitionsMatchTheGolden compares each generic definition with the current
+// model-facing contract in the golden file, as parsed JSON values.
 func TestGenericDefinitionsMatchTheGolden(t *testing.T) {
 	t.Parallel()
 	data, err := os.ReadFile("testdata/defs_golden.json")

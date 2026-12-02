@@ -1,0 +1,134 @@
+package build
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-executor/executor"
+	"github.com/KogenAI/kogen-executor/executor/conformance"
+)
+
+// The policy reads the rendered tool description, not an arm flag or a version.
+// A different tool count here would not constitute equivalent work.
+func TestBatchEvidence(t *testing.T) {
+	for _, extra := range []int{0, 3} {
+		root := conformance.NewCheckout(t)
+		home := physical(t, t.TempDir())
+		seedLogin(t, home)
+		p := newFakeProvider(t)
+		writeFile(t, filepath.Join(root, "README.md"), "# Conformance\nneedle\n", 0644)
+		writeFile(t, filepath.Join(root, "notes"), "known", 0644)
+		b := newConformanceAttempt(t, root, home, p, true)
+		s, err := (nativeExecutor{b: b}).Start(context.Background(), executor.Task{Brief: executor.Brief{Stable: "Gather the independent evidence; then read the file identified by the search."}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := func(v string) map[string]any { return map[string]any{"path": v} }
+		shell := func(v string) map[string]any { return p.call("shell", map[string]any{"command": v}) }
+		items := []map[string]any{shell("git grep -l needle -- '*.md'"), p.call("read_file", path("missing")), shell("git diff --numstat -- README.md"), p.call("read_file", path("notes"))}
+		want := []string{"exit status: 0\nREADME.md\n", "error: missing does not exist", "exit status: 0\n1\t0\tREADME.md\n", "1\tknown"}
+		for i := 0; i < extra; i++ {
+			name := fmt.Sprintf("extra%d", i)
+			writeFile(t, filepath.Join(root, name), name, 0644)
+			items = append(items, p.call("read_file", path(name)))
+			want = append(want, "1\t"+name)
+		}
+		var step handler
+		sent := 0
+		step = func(w http.ResponseWriter, r *http.Request) {
+			requests := p.requests()
+			req := requests[len(requests)-1]
+			var guidance strings.Builder
+			fmt.Fprintln(&guidance, req["instructions"])
+			for _, v := range req["tools"].([]any) {
+				fmt.Fprintln(&guidance, v.(map[string]any)["description"])
+			}
+			text := strings.ToLower(guidance.String())
+			group := strings.Contains(text, "independent") && (strings.Contains(text, "one response") || strings.Contains(text, "same turn") || strings.Contains(text, "one turn") || strings.Contains(text, "together"))
+			var outs []map[string]any
+			for _, it := range req["input"].([]any) {
+				m, _ := it.(map[string]any)
+				if m["type"] == "function_call_output" {
+					outs = append(outs, m)
+				}
+			}
+			if len(outs) != sent {
+				t.Errorf("sent %d calls; received %v", sent, outs)
+			}
+			for i, o := range outs {
+				if i >= len(items) || i >= len(want) || o["call_id"] != items[i]["call_id"] || o["output"] != want[i] {
+					t.Errorf("evidence %d: %v", i, o)
+				}
+			}
+			var calls []map[string]any
+			if sent < 4+extra {
+				end := sent + 1
+				if group {
+					end = 4 + extra
+				}
+				calls = items[sent:end]
+				sent = end
+			} else if sent == 4+extra && len(outs) > 0 {
+				name := strings.TrimSpace(strings.TrimPrefix(fmt.Sprint(outs[0]["output"]), "exit status: 0\n"))
+				c := p.call("read_file", path(name))
+				items = append(items, c)
+				want = append(want, "1\t# Conformance\n2\tneedle")
+				calls = []map[string]any{c}
+				sent++
+			} else {
+				calls = []map[string]any{p.call("finish", map[string]any{"summary": "evidence gathered"})}
+			}
+			if calls[0]["name"] != "finish" {
+				p.then(step)
+			}
+			respondWith(calls, nil)(w, r)
+		}
+		p.then(step)
+		rr, err := s.Round(context.Background(), executor.Input{})
+		if err != nil || rr.Ending != executor.EndFinish {
+			t.Fatalf("round %v: %v", rr, err)
+		}
+		eq(t, "checkpoint", b.Continuation.Stage, StageBuilderVerify)
+		t.Logf("measurement independent=%d requests=%d calls=%d", 4+extra, p.count(), sent+1)
+	}
+}
+
+func TestBatchInterrupted(t *testing.T) {
+	e := newEnv(t)
+	p := e.prov
+	before := e.read(stepsFile)
+	p.then(p.calls("write_file", map[string]any{"path": stepsFile, "content": "changed"}, "write_file", map[string]any{"path": "prefix", "content": "first"}, "shell", map[string]any{"command": "cat prefix >> count; touch waiting; sleep 600"}, "write_file", map[string]any{"path": "tail", "content": "unexpected"}))
+	a, done := e.start()
+	t.Cleanup(func() { a.s.Interrupt("SIGINT"); <-done })
+	waitForRunning(t, filepath.Join(e.root, "waiting"), done, a)
+	a.s.Interrupt("SIGINT")
+	<-done
+	eq(t, "interrupted", a.exit, 130)
+	id := e.onlyRun()
+	_, state := e.checkpoint(id)
+	c := state["continuation"].(map[string]any)
+	eq(t, "durable pre-shell checkpoint", c["stage"], any("tool"))
+	eq(t, "owner", c["owner"], any("build"))
+	var outputs []string
+	for _, v := range c["input"].([]any) {
+		m := v.(map[string]any)
+		if m["type"] == "function_call_output" {
+			outputs = append(outputs, fmt.Sprint(m["output"]))
+		}
+	}
+	eq(t, "checkpoint prefix", outputs, []string{"refused: " + stepsFile + " is part of the approved acceptance baseline", "ok"})
+	r := e.resume(id)
+	eq(t, "resume refused", r.exit, 1)
+	contains(t, "unsafe", r.shown(), "uncertain tool boundary")
+	eq(t, "one effect", e.read("count"), "first")
+	eq(t, "protected", e.read(stepsFile), before)
+	eq(t, "requests", p.count(), 1)
+	if _, err := os.Stat(filepath.Join(e.root, "tail")); !os.IsNotExist(err) {
+		t.Fatal("tail ran")
+	}
+}
