@@ -1,0 +1,115 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/KogenAI/kogen-loop/sys"
+)
+
+type checkLoginContract interface {
+	CheckLogin(context.Context, *sys.Session, Role) error
+}
+
+func observedLoginError(err error) (string, int) {
+	if err == nil {
+		return "", 0
+	}
+	if se, ok := sys.AsError(err); ok {
+		return err.Error(), se.Exit
+	}
+	return err.Error(), -1
+}
+
+func TestCheckLoginContract(t *testing.T) {
+	var expected map[string]map[string]any
+	if err := json.Unmarshal([]byte(os.Getenv("KOGEN_CHECK_LOGIN_TEST_EXPECTED")), &expected); err != nil {
+		t.Fatalf("invalid acceptance expectations: %v", err)
+	}
+	for _, tc := range []struct {
+		name         string
+		expiresIn    int64
+		missing      bool
+		reply        handler
+		observeSaved bool
+	}{
+		{name: "Fresh", expiresIn: 61},
+		{name: "Near59", expiresIn: 59, reply: tokenAnswer("rotated-access", "rotated-refresh", 3600), observeSaved: true},
+		{name: "Near60", expiresIn: 60, reply: tokenAnswer("rotated-access", "rotated-refresh", 3600), observeSaved: true},
+		{name: "Rejected", reply: jsonAnswer(400, map[string]any{"error": "invalid_grant"})},
+		{name: "Missing", missing: true},
+		{name: "UnknownProvider"},
+		{name: "InvalidSeam"},
+		{name: "MissingBaseURL"},
+		{name: "InvalidBudget"},
+		{name: "SpentBudget"},
+	} {
+		want, selected := expected[tc.name]
+		if !selected {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, textAnswer("unexpected model request"))
+			e := newEnv(t, f)
+			if !tc.missing {
+				e.saveCreds("chatgpt", e.chatgptCreds("expires_at", e.clk.Now().Unix()+tc.expiresIn))
+			}
+			role := fixtureRole
+			reply := tc.reply
+			switch tc.name {
+			case "UnknownProvider":
+				role.Provider = "nobody"
+			case "InvalidSeam":
+				e.s = sys.NewWith([]string{"HOME=" + e.home, "KOGEN_PROVIDER_URL=http://127.0.0.1", "KOGEN_AUTH_URL=" + f.srv.URL}, e.home)
+			case "MissingBaseURL":
+				role.Provider = "openai-compatible"
+			case "InvalidBudget":
+				e.c.ResponseBudget = time.Second - 1
+			case "SpentBudget":
+				e.c.ResponseBudget = 5 * time.Second
+				reply = func(w http.ResponseWriter, r *http.Request) {
+					e.clk.advance(5 * time.Second)
+					tokenAnswer("rotated-access", "rotated-refresh", 3600)(w, r)
+				}
+			}
+			if reply != nil {
+				f.authScript(reply)
+			}
+			// Report a missing method as a fixture observation, not a compile failure.
+			var err error
+			if checker, ok := any(e.c).(checkLoginContract); ok {
+				err = checker.CheckLogin(context.Background(), e.s, role)
+			} else {
+				err = fmt.Errorf("*provider.Client does not implement CheckLogin(context.Context, *sys.Session, Role) error")
+			}
+			msg, exit := observedLoginError(err)
+			auth := f.authRequests()
+			refreshes := 0
+			for _, req := range auth {
+				if req.Path == "/api/accounts/oauth/token" && req.Method == http.MethodPost && req.Form.Get("grant_type") == "refresh_token" {
+					refreshes++
+				}
+			}
+			out := map[string]any{
+				"error": msg, "exit": exit, "auth_requests": len(auth),
+				"refresh_requests": refreshes, "model_requests": len(f.requests()),
+			}
+			if tc.observeSaved {
+				out["saved_access"] = e.readCreds("chatgpt")["access_token"]
+			}
+			if tc.missing {
+				out["offline_error"], out["offline_exit"] = observedLoginError(RequireLogin(e.home, []Role{role}))
+			}
+			observed := jsonOf(t, out)
+			fmt.Println("CHECK_LOGIN " + observed)
+			if wantJSON := jsonOf(t, want); observed != wantJSON {
+				t.Errorf("CheckLogin outcome = %s; want %s", observed, wantJSON)
+			}
+		})
+	}
+}
