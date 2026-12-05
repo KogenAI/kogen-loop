@@ -1,0 +1,201 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/KogenAI/kogen-loop/provider"
+	"github.com/KogenAI/kogen-loop/sys"
+)
+
+type observer []map[string]any
+
+func (o *observer) Attempt(r map[string]any) { *o = append(*o, r) }
+func must(err error) {
+	if err != nil {
+		panic("fixture operation failed")
+	}
+}
+func mustEncode(v any) []byte { b, err := json.Marshal(v); must(err); return b }
+
+func main() {
+	mode := os.Args[1]
+	home, err := os.MkdirTemp("", "loop-review-home-")
+	must(err)
+	defer os.RemoveAll(home)
+	now := time.Unix(1800000000, 0)
+	creds := map[string]any{"client_id": "oaiapp_canary-client", "access_token": "canary-saved-access", "refresh_token": "canary-saved-refresh", "expires_at": now.Unix() + 3600}
+	switch mode {
+	case "accepted", "invalid_grant", "blocked":
+		creds["expires_at"] = now.Unix()
+	case "fresh", "qualify-leak", "reused", "unknown", "recovered":
+	default:
+		panic("unknown authentication fixture")
+	}
+	credPath := filepath.Join(home, ".kogen", "credentials", "chatgpt.json")
+	must(os.MkdirAll(filepath.Dir(credPath), 0700))
+	must(os.WriteFile(credPath, mustEncode(creds), 0600))
+	var mu sync.Mutex
+	tokenPosts := 0
+	bearers := []string{}
+	routeOK := true
+	fixtureRole := provider.Role{Provider: "chatgpt", Model: "fixture", Effort: "medium"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("X-Request-Id", "req-fixture")
+		respond := func(status int, body string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+		}
+		switch r.URL.Path {
+		case "/api/accounts/oauth/token":
+			tokenPosts++
+			routeOK = routeOK && r.Method == "POST" && r.ParseForm() == nil && reflect.DeepEqual(map[string][]string(r.PostForm), map[string][]string{
+				"grant_type": {"refresh_token"}, "client_id": {"oaiapp_canary-client"}, "refresh_token": {"canary-saved-refresh"}, "resource": {"https://api.openai.com/v1"},
+			}) && r.Header.Get("Authorization") == ""
+			switch mode {
+			case "accepted", "recovered":
+				respond(200, `{"access_token":"canary-rotated-access","refresh_token":"canary-rotated-refresh","expires_in":3600}`)
+			case "invalid_grant":
+				respond(400, `{"error":"invalid_grant","error_description":"canary-raw-body"}`)
+			case "reused":
+				respond(401, `{"error":{"code":"refresh_token_reused","message":"canary-raw-body"}}`)
+			case "unknown":
+				respond(503, `{"error":{"code":"canary-unknown-code","message":"canary-raw-body"},"callback":"canary-callback","Authorization":"Bearer canary-saved-access"}`)
+			default:
+				routeOK = false
+				respond(400, `{}`)
+			}
+		case "/v1/responses":
+			switch r.Header.Get("Authorization") {
+			case "Bearer canary-saved-access":
+				bearers = append(bearers, "saved")
+			case "Bearer canary-rotated-access":
+				bearers = append(bearers, "rotated")
+			default:
+				bearers = append(bearers, "other")
+			}
+			var body map[string]any
+			parseErr := json.NewDecoder(r.Body).Decode(&body)
+			reasoning, _ := body["reasoning"].(map[string]any)
+			routeOK = routeOK && r.Method == "POST" && parseErr == nil && body["model"] == fixtureRole.Model && reasoning["effort"] == fixtureRole.Effort && body["instructions"] == "Review fixture"
+			if mode == "reused" || mode == "unknown" || (mode == "recovered" && len(bearers) == 1) {
+				respond(401, `{"error":{"code":"unauthorized","type":"authentication_error","message":"rejected"}}`)
+			} else {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":"review completed","annotations":[]}]}}
+
+data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0}}}}
+
+`)
+			}
+		default:
+			routeOK = false
+			respond(404, `{}`)
+		}
+	}))
+	defer srv.Close()
+	s := sys.NewWith([]string{"HOME=" + home, "KOGEN_PROVIDER_URL=" + srv.URL, "KOGEN_AUTH_URL=" + srv.URL}, home)
+	var out, errs strings.Builder
+	s.Stdout, s.Stderr = &out, &errs
+	c := provider.NewClient("kogen fixture")
+	c.HTTP = srv.Client()
+	c.HTTP.Transport = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != srv.Listener.Addr().String() {
+			return nil, fmt.Errorf("non-fixture HTTP destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}
+	defer c.HTTP.CloseIdleConnections()
+	c.Now = func() time.Time { return now }
+	c.Sleep = func(ctx context.Context, d time.Duration) error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		now = now.Add(d)
+		return nil
+	}
+	if mode == "blocked" {
+		c.ResponseBudget = time.Second
+		lock, e := c.Locker.Acquire(strings.TrimSuffix(credPath, ".json") + ".lock")
+		must(e)
+		defer lock.Release()
+	}
+	var obs observer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := c.Respond(ctx, s, provider.Request{Role: fixtureRole, Instructions: "Review fixture", Context: map[string]any{"role": "review", "phase": "review"}}, &obs)
+	mu.Lock()
+	defer mu.Unlock()
+	records := obs
+	attempts := []any{}
+	for _, r := range records {
+		routeOK = routeOK && r["provider"] == "chatgpt" && r["configured_model"] == fixtureRole.Model && r["configured_effort"] == fixtureRole.Effort && r["role"] == "review"
+		attempts = append(attempts, r["authentication"])
+	}
+	raw, e := os.ReadFile(credPath)
+	must(e)
+	var saved map[string]any
+	must(json.Unmarshal(raw, &saved))
+	var original map[string]any
+	must(json.Unmarshal(mustEncode(creds), &original))
+	original["access_token"], original["refresh_token"], original["expires_at"] = "canary-rotated-access", "canary-rotated-refresh", float64(now.Unix()+3600)
+	savedState := "other"
+	if string(mustEncode(saved)) == string(mustEncode(creds)) {
+		savedState = "unchanged"
+	} else if reflect.DeepEqual(saved, original) {
+		savedState = "rotated"
+	}
+	data := map[string]any{"token_posts": tokenPosts, "bearers": bearers, "saved": savedState, "completed": err == nil && resp != nil && len(resp.Items) == 1, "attempts": attempts}
+	if mode == "qualify-leak" {
+		// Deliberately wrong synthetic diagnostic; exercise the same scanner as acceptance.
+		s.Progress("Authorization: Bearer " + creds["access_token"].(string))
+	}
+	diagnostics := string(mustEncode(records)) + out.String() + errs.String()
+	renderMatches := true
+	if err != nil {
+		se, ok := sys.AsError(err)
+		if !ok {
+			panic("unexpected failure type")
+		}
+		render := se.Render()
+		diagnostics += render + string(mustEncode(se.ProviderFailure))
+		data["reason"] = se.Reason
+		data["login_hint"] = strings.Contains(render, "run kogen provider login chatgpt")
+		if value, ok := se.ProviderFailure["authentication"]; ok {
+			data["failure"] = value
+			var authLine map[string]any
+			for _, line := range strings.Split(render, "\n") {
+				if s, ok := strings.CutPrefix(line, "  provider failure: "); ok && json.Unmarshal([]byte(s), &authLine) == nil && authLine["authentication"] != nil {
+					break
+				}
+			}
+			var want any
+			if err := json.Unmarshal(mustEncode(value), &want); err != nil {
+				panic("typed authentication diagnostics are not JSON")
+			}
+			renderMatches = reflect.DeepEqual(authLine["authentication"], want)
+		}
+		if status, ok := se.ProviderFailure["http_status"]; ok {
+			data["inference_status"] = status
+		}
+	}
+	secretFree := !strings.Contains(diagnostics, "canary-") && !strings.Contains(diagnostics, "Bearer ")
+	if !secretFree {
+		data = nil // do not export even synthetic credential values from a bad implementation
+	}
+	fmt.Println(string(mustEncode(map[string]any{"data": data, "route_ok": routeOK, "secret_free": secretFree, "render_matches": renderMatches})))
+}

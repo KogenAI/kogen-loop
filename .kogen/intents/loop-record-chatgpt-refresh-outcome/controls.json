@@ -1,0 +1,87 @@
+{
+  "correct": {
+    "files": {
+      "provider/client.go": {
+        "patch": "--- a/provider/client.go\n+++ b/provider/client.go\n@@ -138,6 +138,7 @@\n \tdeadline time.Time // zero: no budget\n \texpiry   string    // the duration text of the expiry detail; empty: the default 30 minutes\n \tbaseURL  string    // the role's base_url (openai-compatible only)\n+\tauth     *authEvidence\n \tmanaged  bool      // the call authenticates with a managed access snapshot\n }\n \n@@ -310,6 +311,10 @@\n \t\treq.Header.Set(\"User-Agent\", userAgent)\n \t} else {\n \t\treq.Header[\"User-Agent\"] = []string{\"\"}\n+\t}\n+\tif k.auth != nil {\n+\t\tk.auth.outcome = \"\"\n+\t\tk.auth.class = \"transport\"\n \t}\n \tresp, err := k.c.http().Do(req)\n \tvar body []byte\n"
+      },
+      "provider/token.go": {
+        "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -28,7 +28,38 @@\n \n // accessToken is the access token to use now, refreshed first when it expires within 60\n // seconds (GPT-6).\n+type authEvidence struct {\n+ route, outcome, class string\n+ status int\n+ reauth bool\n+}\n+\n+func (a *authEvidence) diagnostics() map[string]any {\n+ m := map[string]any{\"route\": a.route}\n+ if a.outcome != \"\" { m[\"refresh_outcome\"] = a.outcome }; if a.class != \"\" { m[\"failure_class\"] = a.class }\n+ if a.status != 0 { m[\"http_status\"] = a.status }\n+ if a.reauth { m[\"reauthorization_required\"] = true }\n+ return m\n+}\n+\n+func (a *authEvidence) classify(status int, tok map[string]any) {\n+ a.status = status\n+ if status == 0 { return }; a.outcome = \"refused\"\n+ code, _ := tok[\"error\"].(string)\n+ if obj, ok := tok[\"error\"].(map[string]any); ok { code, _ = obj[\"code\"].(string) }\n+ switch code {\n+ case \"invalid_grant\", \"refresh_token_expired\", \"refresh_token_reused\", \"refresh_token_invalidated\":\n+  a.class, a.reauth = code, true\n+ case \"temporarily_unavailable\", \"server_error\", \"invalid_request\", \"invalid_client\", \"unauthorized_client\", \"unsupported_grant_type\", \"invalid_scope\":\n+  a.class = code\n+ default:\n+  a.class = \"http_error\"\n+  if status == 200 { a.class = \"invalid_response\" }\n+ }\n+}\n+\n func (k *call) accessToken() (string, error) {\n+ if k.info.chatgpt() && k.auth == nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"not_attempted\"} }\n \tif err := k.check(); err != nil {\n \t\treturn \"\", err\n \t}\n@@ -41,10 +72,12 @@\n \t\treturn storedKey(k.home, k.info)\n \t}\n \tc, err := storedCredentials(k.home, k.info)\n-\tif err != nil {\n-\t\treturn \"\", err\n-\t}\n-\tif c.hasMode() {\n+ if err != nil {\n+  if k.auth != nil { k.auth.class, k.auth.reauth = \"credential_unavailable\", true }\n+  return \"\", err\n+ }\n+ if c.hasMode() {\n+  if k.auth != nil { k.auth.route = \"managed_access\" }\n \t\treturn k.managedToken(c)\n \t}\n \tif c.expiresAt()-60 <= k.unix() {\n@@ -76,15 +109,17 @@\n // refreshed refreshes under the exclusive credentials lock; another Kogen may already have\n // rotated the token, in which case its newer one is used.\n func (k *call) refreshed(stale string, reason refreshReason) (string, error) {\n-\treturn k.withLock(func() (string, error) {\n+\tif k.auth != nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"not_attempted\", class: \"local_stop\"} }\n+ return k.withLock(func() (string, error) {\n \t\tc, err := storedCredentials(k.home, k.info)\n \t\tif err != nil {\n \t\t\treturn \"\", err\n \t\t}\n \t\tif text(c[\"access_token\"]) != stale && c.expiresAt()-60 > k.unix() {\n-\t\t\treturn text(c[\"access_token\"]), nil\n-\t\t}\n-\t\treturn k.refresh(c, reason)\n+\t\t\tif k.auth != nil { k.auth.class = \"\" }\n+   return text(c[\"access_token\"]), nil\n+  }\n+  return k.refresh(c, reason)\n \t})\n }\n \n@@ -102,6 +137,7 @@\n \t\treturn \"\", err\n \t}\n \tif status == 200 && nonempty(tok[\"access_token\"]) {\n+  if k.auth != nil { k.auth.outcome, k.auth.class = \"accepted\", \"local_stop\" }\n \t\tnext := make(credentials, len(c))\n \t\tfor key, v := range c {\n \t\t\tnext[key] = v\n@@ -114,9 +150,15 @@\n \t\tif err := writeCredentials(k.home, k.info, next); err != nil {\n \t\t\treturn \"\", err\n \t\t}\n-\t\treturn text(tok[\"access_token\"]), nil\n-\t}\n-\tif tok[\"error\"] == \"invalid_grant\" || reason == refreshAfter401 {\n+\t\tif k.auth != nil { k.auth.class = \"\" }\n+  return text(tok[\"access_token\"]), nil\n+ }\n+ if k.auth != nil {\n+  k.auth.classify(status, tok)\n+  if k.auth.reauth || reason == refreshAfter401 { return \"\", k.rejected(nil) }\n+  return \"\", providerFail(\"login\", \"the ChatGPT sign-in expired and could not be refreshed\")\n+ }\n+ if tok[\"error\"] == \"invalid_grant\" || reason == refreshAfter401 {\n \t\treturn \"\", k.rejected(nil)\n \t}\n \treturn \"\", providerFail(\"login\", \"the \"+k.info.Label+\" sign-in expired and could not be refreshed; \"+loginHint(k.info))\n@@ -146,7 +188,9 @@\n \tif k.managed {\n \t\treturn withDiagnostics(managedStop(\"was rejected\"), diag)\n \t}\n-\te := providerFail(\"login\", \"the \"+k.info.Label+\" sign-in was rejected; \"+loginHint(k.info))\n+\tdetail := \"the \" + k.info.Label + \" sign-in was rejected\"\n+ if k.auth == nil || k.auth.reauth { detail += \"; \" + loginHint(k.info) }\n+ e := providerFail(\"login\", detail)\n \treturn withDiagnostics(e, diag)\n }\n \n"
+      },
+      "provider/respond.go": {
+        "patch": "--- a/provider/respond.go\n+++ b/provider/respond.go\n@@ -125,6 +125,7 @@\n \top      operation\n \tmodel   string\n \n+\tpendingAuth401 map[string]any\n \trequestID   string\n \tcacheStatus string\n \trespMeta    map[string]any\n@@ -253,7 +254,15 @@\n \t} else {\n \t\tresp, err = r.attempts()\n \t}\n-\terr = modelHint(err, info, req.Role)\n+\tif err != nil && k.auth != nil && (k.auth.class != \"\" || isLoginError(err)) {\n+  if se, ok := sys.AsError(err); ok {\n+   diag := map[string]any{}\n+   for key, value := range se.ProviderFailure {diag[key] = value}\n+   diag[\"authentication\"] = k.auth.diagnostics()\n+   err = withDiagnostics(err, diag)\n+  }\n+ }\n+ err = modelHint(err, info, req.Role)\n \tif e, ok := err.(*sys.Error); ok && e.Class == \"provider\" && (e.Reason == \"refused\" || e.Reason == \"model_unavailable\" || e.Reason == \"context_too_long\") {\n \t\tclassification := Classify(req, s)\n \t\tcopy := *e\n@@ -275,6 +284,11 @@\n // modelHint adds the fix to a provider's refusal of the model or the request (KOGEN-057):\n // Kogen sends any configured model and effort unchanged, so a refusal may mean the provider\n // does not offer them. The first line stays the provider's error; nothing is retried.\n+func isLoginError(err error) bool {\n+ e, ok := sys.AsError(err)\n+ return ok && e.Class == \"provider\" && e.Reason == \"login\"\n+}\n+\n func modelHint(err error, info Info, role Role) error {\n \te, ok := err.(*sys.Error)\n \tif !ok || e.Class != \"provider\" {\n@@ -381,7 +395,7 @@\n \tif err != nil {\n \t\treturn nil, err\n \t}\n-\tres, err := r.transport(token)\n+\tres, err := r.transport(token, false)\n \tif err != nil {\n \t\treturn nil, err\n \t}\n@@ -389,7 +403,7 @@\n \t\t// A definite nonexecuting cache-key refusal is compatibility, not a\n \t\t// transient retry. Keep the same call deadline and token; strip once.\n \t\tr.stripKey()\n-\t\tres, err = r.transport(token)\n+\t\tres, err = r.transport(token, false)\n \t\tif err != nil {\n \t\t\treturn nil, err\n \t\t}\n@@ -425,7 +439,7 @@\n \t\t}\n \t\tused := token\n \t\ttoken = \"\"\n-\t\tres, err := r.transport(used)\n+\t\tres, err := r.transport(used, r.k.info.chatgpt() && !refreshed && !r.k.managed)\n \t\tif err != nil {\n \t\t\treturn nil, err\n \t\t}\n@@ -437,6 +451,11 @@\n \t\t\t\treturn nil, r.k.rejected(res.fail.diagnostics())\n \t\t\t}\n \t\t\tfresh, rerr := r.k.refreshed(used, refreshAfter401)\n+   if rec := r.pendingAuth401; rec != nil {\n+    rec[\"authentication\"] = r.k.auth.diagnostics()\n+    r.pendingAuth401 = nil\n+    r.obs.Attempt(rec)\n+   }\n \t\t\tif rerr != nil {\n \t\t\t\treturn nil, withDiagnostics(rerr, res.fail.diagnostics())\n \t\t\t}\n@@ -523,7 +542,7 @@\n }\n \n // transport makes one HTTP attempt and records it.\n-func (r *run) transport(token string) (result, error) {\n+func (r *run) transport(token string, delayAuth401 bool) (result, error) {\n \tif b := r.req.Budget; b != nil {\n \t\t// A cancelled or expired parent keeps its existing outcome and reserves nothing: the\n \t\t// exchange below fails before anything is sent.\n@@ -552,7 +571,7 @@\n \t\t// The refusal is evidence of the route, whatever happens next.\n \t\tr.markUnsupported()\n \t}\n-\tr.record(res, err, start, ts, load)\n+\tr.record(res, err, start, ts, load, delayAuth401)\n \treturn res, err\n }\n \n@@ -1106,7 +1125,7 @@\n }\n \n // record sends the attempt's usage record to the Observer.\n-func (r *run) record(res result, err error, start time.Time, ts string, load any) {\n+func (r *run) record(res result, err error, start time.Time, ts string, load any, delayAuth401 bool) {\n \tcompleted := err == nil && res.kind == resOK\n \toutcome := \"failed\"\n \tswitch {\n@@ -1211,7 +1230,10 @@\n \t\tr.cacheStatus, _ = cache[\"status\"].(string)\n \t\tr.respMeta = meta\n \t}\n-\tif r.obs != nil {\n-\t\tr.obs.Attempt(rec)\n-\t}\n-}\n+\tif r.k.auth != nil { rec[\"authentication\"] = r.k.auth.diagnostics() }\n+ if r.obs != nil {\n+  if delayAuth401 && err == nil && res.kind == resUnauthorized {\n+   r.pendingAuth401 = rec\n+  } else { r.obs.Attempt(rec) }\n+ }\n+}\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "Fresh credentials mislabeled as refreshed",
+      "scenario": "Successful runs unchanged",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/token.go": {
+          "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -59,7 +59,7 @@\n }\n \n func (k *call) accessToken() (string, error) {\n- if k.info.chatgpt() && k.auth == nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"not_attempted\"} }\n+ if k.info.chatgpt() && k.auth == nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"accepted\"} }\n \tif err := k.check(); err != nil {\n \t\treturn \"\", err\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "Proactive acceptance hidden",
+      "scenario": "An expiring sign-in refreshes and completes the same Review",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/token.go": {
+          "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -137,7 +137,7 @@\n \t\treturn \"\", err\n \t}\n \tif status == 200 && nonempty(tok[\"access_token\"]) {\n-  if k.auth != nil { k.auth.outcome, k.auth.class = \"accepted\", \"local_stop\" }\n+  if k.auth != nil { k.auth.outcome, k.auth.class = \"not_attempted\", \"local_stop\" }\n \t\tnext := make(credentials, len(c))\n \t\tfor key, v := range c {\n \t\t\tnext[key] = v\n"
+        }
+      }
+    },
+    {
+      "name": "Permanent refusal never recommends reauthorization",
+      "scenario": "Refresh outcome is recorded",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/token.go": {
+          "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -49,7 +49,7 @@\n  if obj, ok := tok[\"error\"].(map[string]any); ok { code, _ = obj[\"code\"].(string) }\n  switch code {\n  case \"invalid_grant\", \"refresh_token_expired\", \"refresh_token_reused\", \"refresh_token_invalidated\":\n-  a.class, a.reauth = code, true\n+  a.class, a.reauth = code, false\n  case \"temporarily_unavailable\", \"server_error\", \"invalid_request\", \"invalid_client\", \"unauthorized_client\", \"unsupported_grant_type\", \"invalid_scope\":\n   a.class = code\n  default:\n"
+        }
+      }
+    },
+    {
+      "name": "After-401 evidence discards the refresh result",
+      "scenario": "A refused refresh after 401 retains the token cause and the inference status",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/respond.go": {
+          "patch": "--- a/provider/respond.go\n+++ b/provider/respond.go\n@@ -452,7 +452,7 @@\n \t\t\t}\n \t\t\tfresh, rerr := r.k.refreshed(used, refreshAfter401)\n    if rec := r.pendingAuth401; rec != nil {\n-    rec[\"authentication\"] = r.k.auth.diagnostics()\n+    delete(rec, \"authentication\")\n     r.pendingAuth401 = nil\n     r.obs.Attempt(rec)\n    }\n"
+        }
+      }
+    },
+    {
+      "name": "Unknown token code leaked as a diagnostic",
+      "scenario": "No secrets in the record",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/token.go": {
+          "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -53,7 +53,7 @@\n  case \"temporarily_unavailable\", \"server_error\", \"invalid_request\", \"invalid_client\", \"unauthorized_client\", \"unsupported_grant_type\", \"invalid_scope\":\n   a.class = code\n  default:\n-  a.class = \"http_error\"\n+  a.class = code\n   if status == 200 { a.class = \"invalid_response\" }\n  }\n }\n"
+        }
+      }
+    },
+    {
+      "name": "Local stop mislabeled as refusal",
+      "scenario": "A lock wait that spends the budget is not a provider refusal",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/token.go": {
+          "patch": "--- a/provider/token.go\n+++ b/provider/token.go\n@@ -109,7 +109,7 @@\n // refreshed refreshes under the exclusive credentials lock; another Kogen may already have\n // rotated the token, in which case its newer one is used.\n func (k *call) refreshed(stale string, reason refreshReason) (string, error) {\n-\tif k.auth != nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"not_attempted\", class: \"local_stop\"} }\n+\tif k.auth != nil { k.auth = &authEvidence{route: \"chatgpt_oauth\", outcome: \"refused\", class: \"local_stop\"} }\n  return k.withLock(func() (string, error) {\n \t\tc, err := storedCredentials(k.home, k.info)\n \t\tif err != nil {\n"
+        }
+      }
+    },
+    {
+      "name": "Retry uses a different reasoning configuration",
+      "scenario": "Recovery after 401 uses the rotated credential and retains both attempts",
+      "step": "Then loop-record-chatgpt-refresh-outcome: the retained authentication evidence matches",
+      "files": {
+        "provider/respond.go": {
+          "patch": "--- a/provider/respond.go\n+++ b/provider/respond.go\n@@ -461,7 +461,11 @@\n \t\t\t}\n \t\t\trefreshed = true\n \t\t\t// A short-lived SuperGrok grant still gets exactly one retry after its 401 refresh.\n-\t\t\tif r.k.info.supergrok() {\n+\t\t\tif r.k.info.chatgpt() {\n+    r.rend.body[\"reasoning\"] = map[string]any{\"effort\":\"low\"}\n+    r.encoded, _ = encodeBody(r.k.info, r.rend.body)\n+   }\n+   if r.k.info.supergrok() {\n \t\t\t\ttoken = fresh\n \t\t\t}\n \t\tcase resTransient:\n"
+        }
+      }
+    }
+  ]
+}
