@@ -1,0 +1,91 @@
+{
+  "correct": {
+    "files": {
+      "tools/defs.go": {
+        "patch": "--- a/tools/defs.go\n+++ b/tools/defs.go\n@@ -34,17 +34,18 @@\n \tfor i, r := range required {\n \t\treq[i] = r\n \t}\n+\treturn (*Tools)(nil).FunctionDefinition(name, description, map[string]any{\n+\t\t\"type\": \"object\", \"properties\": props, \"required\": req, \"additionalProperties\": false,\n+\t}, false)\n+}\n+\n+// FunctionDefinition builds a caller-owned native function definition. For Responses\n+// and Chat Completions the provider validates parameters when strict is true.\n+// The receiver is unused, like Definition.\n+func (*Tools) FunctionDefinition(name, description string, parameters map[string]any, strict bool) map[string]any {\n \treturn map[string]any{\n-\t\t\"type\":        \"function\",\n-\t\t\"name\":        name,\n-\t\t\"description\": description,\n-\t\t\"parameters\": map[string]any{\n-\t\t\t\"type\":                 \"object\",\n-\t\t\t\"properties\":           props,\n-\t\t\t\"required\":             req,\n-\t\t\t\"additionalProperties\": false,\n-\t\t},\n-\t\t\"strict\": false,\n+\t\t\"type\": \"function\", \"name\": name, \"description\": description,\n+\t\t\"parameters\": parameters, \"strict\": strict,\n \t}\n }\n \n"
+      },
+      "provider/profiles.go": {
+        "patch": "--- a/provider/profiles.go\n+++ b/provider/profiles.go\n@@ -22,16 +22,17 @@\n }\n \n type Settings struct {\n-\tWire      string `json:\"wire\"`\n-\tStream    bool   `json:\"stream\"`\n-\tEffort    string `json:\"effort\"`\n-\tReasoning string `json:\"reasoning\"`\n-\tOutput    string `json:\"output\"`\n-\tTools     string `json:\"tools\"`\n-\tSchema    string `json:\"schema\"`\n-\tReplay    string `json:\"replay\"`\n-\tCache     string `json:\"cache\"`\n-\tImages    string `json:\"images\"`\n+\tWire        string `json:\"wire\"`\n+\tStream      bool   `json:\"stream\"`\n+\tEffort      string `json:\"effort\"`\n+\tReasoning   string `json:\"reasoning\"`\n+\tOutput      string `json:\"output\"`\n+\tTools       string `json:\"tools\"`\n+\tSchema      string `json:\"schema\"`\n+\tStrictTools string `json:\"strict_tools,omitempty\"`\n+\tReplay      string `json:\"replay\"`\n+\tCache       string `json:\"cache\"`\n+\tImages      string `json:\"images\"`\n }\n \n type Qualification struct {\n"
+      },
+      "provider/wire.go": {
+        "patch": "--- a/provider/wire.go\n+++ b/provider/wire.go\n@@ -6,8 +6,9 @@\n \tbody    map[string]any\n \theaders map[string]string\n \t// mode and boundaries describe the cache controls the request carries.\n-\tmode       any\n-\tboundaries []any\n+\tmode              any\n+\tboundaries        []any\n+\tstrictUnavailable bool\n }\n \n // render writes the request for the provider's wire: the frozen front (instructions, tools\n@@ -29,11 +30,19 @@\n \tif req.Budget.outputCeiling() > 0 && info.wire == wireResponses {\n \t\treturn rendered{}, providerFail(\"unsupported_capability\", \"the stage request budget's MaxOutputTokens cannot be sent on \"+info.Label+\" (\"+wireLabel(info.wire)+\" route \"+info.Name+\"): only the Messages and Chat Completions wires carry an output-token field; leave MaxOutputTokens zero\")\n \t}\n-\tswitch info.wire {\n-\tcase wireChat:\n-\t\treturn renderChat(info, req, id, input)\n-\tcase wireMessages:\n+\tif info.wire == wireMessages {\n \t\treturn renderMessages(info, req, id, input)\n+\t}\n+\tvar strictUnavailable bool\n+\tvar err error\n+\treq.Tools, strictUnavailable, err = strictToolDefinitions(req)\n+\tif err != nil {\n+\t\treturn rendered{}, err\n+\t}\n+\tif info.wire == wireChat {\n+\t\tr, err := renderChat(info, req, id, input)\n+\t\tr.strictUnavailable = strictUnavailable\n+\t\treturn r, err\n \t}\n \tbody := map[string]any{\n \t\t\"model\":        req.Role.Model,\n@@ -63,7 +72,7 @@\n \t\t\tbody[\"tool_choice\"] = map[string]any{\"type\": \"function\", \"name\": req.ToolChoice}\n \t\t}\n \t}\n-\tr := rendered{body: body, mode: \"implicit\"}\n+\tr := rendered{body: body, mode: \"implicit\", strictUnavailable: strictUnavailable}\n \tswitch {\n \tcase info.chatgpt():\n \t\tr.headers = map[string]string{\"session_id\": id, \"conversation_id\": id}\n"
+      },
+      "provider/respond.go": {
+        "patch": "--- a/provider/respond.go\n+++ b/provider/respond.go\n@@ -1212,6 +1212,10 @@\n \t} {\n \t\trec[k] = v\n \t}\n+\tdelete(rec, \"strict_unavailable\")\n+\tif r.rend.strictUnavailable {\n+\t\trec[\"strict_unavailable\"] = true\n+\t}\n \tfor k, v := range r.so.fields() {\n \t\trec[k] = v\n \t}\n"
+      },
+      "provider/strict_tools.go": "package provider\n\nimport (\n\t\"fmt\"\n\t\"maps\"\n\t\"slices\"\n\t\"strings\"\n)\n\nfunc strictToolDefinitions(req Request) ([]any, bool, error) {\n\tout := req.Tools\n\tunavailable := false\n\tfor i, v := range req.Tools {\n\t\ttool, ok := asMap(v)\n\t\tif !ok || tool[\"type\"] != \"function\" || tool[\"strict\"] != true {\n\t\t\tcontinue\n\t\t}\n\t\tname, _ := tool[\"name\"].(string)\n\t\tfail := func(detail string) ([]any, bool, error) {\n\t\t\treturn nil, false, providerFail(\"refused\", fmt.Sprintf(\"strict schema for tool %q: %s\", name, detail))\n\t\t}\n\t\t// Validate the JSON schema as it would appear on the wire, including []string required lists.\n\t\tparams, err := encodeJSON(tool[\"parameters\"])\n\t\tif err != nil {\n\t\t\treturn fail(\"parameters must be a JSON object schema\")\n\t\t}\n\t\tvalue, err := decodeJSON(params)\n\t\troot, ok := asMap(value)\n\t\tif err != nil || !ok || root[\"type\"] != \"object\" {\n\t\t\treturn fail(\"parameters must be a JSON object schema\")\n\t\t}\n\t\tif detail := strictObjectProblem(root, \"parameters\"); detail != \"\" {\n\t\t\treturn fail(detail)\n\t\t}\n\t\tif p := ResolveProfile(req.Role); p != nil && p.Settings.StrictTools == \"unsupported\" {\n\t\t\tif !unavailable {\n\t\t\t\tout = slices.Clone(req.Tools)\n\t\t\t}\n\t\t\tunavailable = true\n\t\t\tnonStrict := copyMap(tool)\n\t\t\tnonStrict[\"strict\"] = false\n\t\t\tout[i] = nonStrict\n\t\t}\n\t}\n\treturn out, unavailable, nil\n}\n\nfunc strictObjectProblem(schema map[string]any, path string) string {\n\tprops, hasProps := schema[\"properties\"].(map[string]any)\n\tisObject := schema[\"type\"] == \"object\" || hasProps\n\tif types, ok := schema[\"type\"].([]any); ok {\n\t\tisObject = isObject || slices.Contains(types, any(\"object\"))\n\t}\n\tif isObject {\n\t\tif schema[\"additionalProperties\"] != false {\n\t\t\treturn path + \" must set additionalProperties false\"\n\t\t}\n\t\trequired, _ := schema[\"required\"].([]any)\n\t\tfor _, name := range slices.Sorted(maps.Keys(props)) {\n\t\t\tif !slices.Contains(required, any(name)) {\n\t\t\t\treturn path + \".\" + name + \" must be required\"\n\t\t\t}\n\t\t}\n\t}\n\tfor _, key := range []string{\"properties\", \"$defs\", \"definitions\", \"patternProperties\", \"dependentSchemas\"} {\n\t\tchildren, _ := schema[key].(map[string]any)\n\t\tfor _, name := range slices.Sorted(maps.Keys(children)) {\n\t\t\tchild, _ := asMap(children[name])\n\t\t\tat := path + \".\" + name\n\t\t\tif key != \"properties\" {\n\t\t\t\tat = path + \".\" + key + \".\" + name\n\t\t\t}\n\t\t\tif detail := strictObjectProblem(child, at); detail != \"\" {\n\t\t\t\treturn detail\n\t\t\t}\n\t\t}\n\t}\n\tfor _, key := range []string{\"items\", \"anyOf\", \"oneOf\", \"allOf\", \"prefixItems\", \"contains\", \"not\", \"if\", \"then\", \"else\", \"propertyNames\", \"additionalProperties\", \"unevaluatedProperties\", \"unevaluatedItems\"} {\n\t\tat := path + \".\" + key\n\t\tif strings.HasSuffix(at, \".items\") {\n\t\t\tat = path + \"[]\"\n\t\t}\n\t\tswitch children := schema[key].(type) {\n\t\tcase map[string]any:\n\t\t\tif detail := strictObjectProblem(children, at); detail != \"\" {\n\t\t\t\treturn detail\n\t\t\t}\n\t\tcase []any:\n\t\t\tfor i, v := range children {\n\t\t\t\tchild, _ := asMap(v)\n\t\t\t\tif detail := strictObjectProblem(child, fmt.Sprintf(\"%s[%d]\", at, i)); detail != \"\" {\n\t\t\t\t\treturn detail\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\treturn \"\"\n}\n"
+    }
+  },
+  "wrong": [
+    {
+      "name": "ignore strict builder option",
+      "scenario": "Opt-in strict definition",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: submit_review is built by the strict option and its complete schema is sent with strict true on both wires",
+      "files": {
+        "tools/defs.go": {
+          "patch": "--- a/tools/defs.go\n+++ b/tools/defs.go\n@@ -45,7 +45,7 @@\n func (*Tools) FunctionDefinition(name, description string, parameters map[string]any, strict bool) map[string]any {\n \treturn map[string]any{\n \t\t\"type\": \"function\", \"name\": name, \"description\": description,\n-\t\t\"parameters\": parameters, \"strict\": strict,\n+\t\t\"parameters\": parameters, \"strict\": false,\n \t}\n }\n \n"
+        }
+      }
+    },
+    {
+      "name": "enable strict for stock shell",
+      "scenario": "Default unchanged",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: shell and read_file have strict false and the Responses and Chat request SHA-256 digests are \"b6d60b1ebb136ff2aa3bbc44752661740740b75f6f78b0fd29b6183e1ba80314\" and \"8ca86eaf4ba8b5203725eaf04199ad9ae2fb9329640327083e6801b225c4b79d\"",
+      "files": {
+        "provider/strict_tools.go": {
+          "patch": "--- a/provider/strict_tools.go\n+++ b/provider/strict_tools.go\n@@ -12,6 +12,14 @@\n \tunavailable := false\n \tfor i, v := range req.Tools {\n \t\ttool, ok := asMap(v)\n+\t\tif ok && tool[\"name\"] == \"shell\" {\n+\t\t\tif !unavailable {\n+\t\t\t\tout = slices.Clone(req.Tools)\n+\t\t\t}\n+\t\t\tchanged := copyMap(tool)\n+\t\t\tchanged[\"strict\"] = true\n+\t\t\tout[i] = changed\n+\t\t}\n \t\tif !ok || tool[\"type\"] != \"function\" || tool[\"strict\"] != true {\n \t\t\tcontinue\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "send optional property",
+      "scenario": "Incompatible schema refused before sending",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: both wires refuse submit_review locally naming \"findings\" and make no request",
+      "files": {
+        "provider/strict_tools.go": {
+          "patch": "--- a/provider/strict_tools.go\n+++ b/provider/strict_tools.go\n@@ -57,7 +57,7 @@\n \t\t}\n \t\trequired, _ := schema[\"required\"].([]any)\n \t\tfor _, name := range slices.Sorted(maps.Keys(props)) {\n-\t\t\tif !slices.Contains(required, any(name)) {\n+\t\t\tif len(required) == 0 && !slices.Contains(required, any(name)) {\n \t\t\t\treturn path + \".\" + name + \" must be required\"\n \t\t\t}\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "send open nested object",
+      "scenario": "An open object inside array items is refused locally",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: both wires refuse submit_review locally naming \"findings\" and make no request",
+      "files": {
+        "provider/strict_tools.go": {
+          "patch": "--- a/provider/strict_tools.go\n+++ b/provider/strict_tools.go\n@@ -52,7 +52,7 @@\n \t\tisObject = isObject || slices.Contains(types, any(\"object\"))\n \t}\n \tif isObject {\n-\t\tif schema[\"additionalProperties\"] != false {\n+\t\tif path == \"parameters\" && schema[\"additionalProperties\"] != false {\n \t\t\treturn path + \" must set additionalProperties false\"\n \t\t}\n \t\trequired, _ := schema[\"required\"].([]any)\n"
+        }
+      }
+    },
+    {
+      "name": "send strict on a marked route",
+      "scenario": "Unsupported routes fall back",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: both wires send the same schema with strict false",
+      "files": {
+        "provider/strict_tools.go": {
+          "patch": "--- a/provider/strict_tools.go\n+++ b/provider/strict_tools.go\n@@ -38,7 +38,7 @@\n \t\t\t}\n \t\t\tunavailable = true\n \t\t\tnonStrict := copyMap(tool)\n-\t\t\tnonStrict[\"strict\"] = false\n+\t\t\tnonStrict[\"strict\"] = true\n \t\t\tout[i] = nonStrict\n \t\t}\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "omit downgrade log",
+      "scenario": "Unsupported routes fall back",
+      "step": "And loop-strict-tool-schema-for-compatible-wires: both attempt records carry strict_unavailable for the sending route and configured model",
+      "files": {
+        "provider/respond.go": {
+          "patch": "--- a/provider/respond.go\n+++ b/provider/respond.go\n@@ -1213,9 +1213,6 @@\n \t\trec[k] = v\n \t}\n \tdelete(rec, \"strict_unavailable\")\n-\tif r.rend.strictUnavailable {\n-\t\trec[\"strict_unavailable\"] = true\n-\t}\n \tfor k, v := range r.so.fields() {\n \t\trec[k] = v\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "leak strict in Claude body",
+      "scenario": "Claude path unaffected",
+      "step": "Then loop-strict-tool-schema-for-compatible-wires: the Messages request SHA-256 digest is \"a8feafd35d1918d44484706f4ff49994d17aafb61e188c015fece2222ddd7960\" with no strict key in its tools",
+      "files": {
+        "provider/messages.go": {
+          "patch": "--- a/provider/messages.go\n+++ b/provider/messages.go\n@@ -50,6 +50,9 @@\n \t\tfor i, t := range req.Tools {\n \t\t\tm, _ := asMap(t)\n \t\t\ttools[i] = map[string]any{\"name\": m[\"name\"], \"description\": m[\"description\"], \"input_schema\": m[\"parameters\"]}\n+\t\t\tif strict, ok := m[\"strict\"]; ok && strict == true {\n+\t\t\t\ttools[i].(map[string]any)[\"strict\"] = strict\n+\t\t\t}\n \t\t}\n \t\tlast := tools[len(tools)-1].(map[string]any)\n \t\tlast[\"cache_control\"] = ephemeral()\n"
+        }
+      }
+    }
+  ]
+}
